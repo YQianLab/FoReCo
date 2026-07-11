@@ -14,7 +14,7 @@ The implementation, environment configuration, dataset organization, prototype c
 ## Installation
 
 ```bash
-git clone <FoReCo-repository-url>
+git clone https://github.com/YQianLab/FoReCo.git
 cd FoReCo
 
 conda create -n foreco python=3.9
@@ -29,10 +29,6 @@ FoReCo is developed using Detectron2 and follows the dependency configuration of
 ## Enable FoReCo
 
 Before training or evaluating FoReCo, open:
-
-```text
-FoReCo/detectron2/modeling/meta_arch/foreco/__init__.py
-```
 
 Set both switches to `True`:
 
