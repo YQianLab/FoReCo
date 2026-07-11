@@ -1,0 +1,467 @@
+
+from typing import Dict, List, Optional, Tuple
+import torch
+from torch import nn
+from torch.nn import functional as F
+import math
+from lib.regionprop import box_xyxy_clamp, box_merge
+
+ER_MAX = 8
+ER_MIN = 1
+ERF_CHANNEL = 32
+
+import warnings
+# 忽略所有警告
+warnings.filterwarnings("ignore")
+
+
+
+def distance_embed( x, temperature = 10000, num_pos_feats = 32, scale=10.0):
+    x = x[..., None]
+    scale = 2 * math.pi * scale
+    dim_t = torch.arange(num_pos_feats)
+    dim_t = temperature ** (2 * torch.div(dim_t, 2, rounding_mode="floor") / num_pos_feats)
+    sin_x = x * scale / dim_t.to(x.device)
+    emb = torch.cat([sin_x[..., 0::2].sin(), sin_x[..., 1::2].cos()], dim=-1)
+    return emb # [bs, n_dist, n_emb]
+    
+def interpolate(seq, T, mode='linear', force=False):
+    # seq: B x C x L
+    if (seq.shape[-1] < T) or force:
+        return F.interpolate(seq, T, mode=mode) 
+    else:
+    #     # assume is sorted ascending order
+        return seq[:, :, -T:]
+        
+def limit_expand_rate_orxy(
+    box: torch.Tensor,
+    HW,
+    expand_rate: torch.Tensor,
+    eps: float = 1e-6,
+    margin: float = 1e-6,):
+    H, W = HW
+    x1, y1, x2, y2 = box[:, 1], box[:, 2], box[:, 3], box[:, 4]
+
+    cx, cy, w, h = 0.5 * (x1 + x2), 0.5 * (y1 + y2), (x2 - x1).clamp(min=eps), (y2 - y1).clamp(min=eps)
+
+    sx_fail = torch.maximum(2.0 * cx / w, 2.0 * (W - cx) / w)
+    sx_max = (sx_fail - margin).clamp(min=0.0)  
+
+    sy_fail = torch.maximum(2.0 * cy / h, 2.0 * (H - cy) / h)
+    sy_max = (sy_fail - margin).clamp(min=0.0)
+
+    new_expand_rate = torch.minimum(expand_rate, sx_max)
+    new_expand_rate = torch.minimum(new_expand_rate, sy_max)
+
+    return new_expand_rate
+    
+class SinusoidalPositionEmbeddings(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+    
+    def forward(self, time):
+        device = time.device
+        half_dim = self.dim // 2
+        embeddings = math.log(10000) / (half_dim - 1)
+        embeddings = torch.exp(torch.arange(half_dim, device=device) * -embeddings)
+        embeddings = time[:, None] * embeddings[None, :]
+        embeddings = torch.cat((embeddings.sin(), embeddings.cos()), dim=-1)
+        return embeddings
+        
+class SuppportRegionNet(nn.Module):
+    def __init__(self, input_dim, hidden_dim, has_input_mask=False, num_layers=3, dropout=0.5, 
+                mask_temperature=0.1, erf_in_channel=96 # embedding | class
+    ):
+        super().__init__()
+        self.has_input_mask = has_input_mask
+        start_mask_dim = 1 if has_input_mask else 0
+        self.mask_temperature = mask_temperature
+    
+        self.main_layers = nn.ModuleList()
+        self.mask_layers = nn.ModuleList()
+            
+        self.dropout = nn.Dropout(p=dropout)
+        self.num_layers = num_layers
+
+        
+        mid_erf_out_channel = 1
+    
+        for i in range(num_layers):
+            channels = input_dim if i == 0 else hidden_dim
+            self.main_layers.append(nn.Sequential(
+                nn.Conv2d(channels + start_mask_dim + mid_erf_out_channel, hidden_dim, kernel_size=3, stride=1, padding=1),
+                nn.BatchNorm2d(hidden_dim),
+                nn.ReLU(),
+            ))
+    
+            self.mask_layers.append(nn.Conv2d(hidden_dim, 1, kernel_size=3, stride=1, padding=1))
+            start_mask_dim += 1
+    
+    
+        #改==============================================
+        mid_erf_channel = 32
+        self.block_fusion_erf_cnn = nn.ModuleList([
+            nn.Sequential(nn.Conv2d(erf_in_channel, mid_erf_channel, kernel_size=3, stride=1, padding=1)),
+            nn.Sequential(nn.Conv2d(mid_erf_channel, mid_erf_channel, kernel_size=3, stride=1, padding=1)),
+            nn.Sequential(nn.Conv2d(mid_erf_channel, mid_erf_channel, kernel_size=3, stride=1, padding=1)),])
+        
+        self.block_reduce_erf_cnn = nn.ModuleList([
+            nn.Sequential(nn.Conv2d(mid_erf_channel, mid_erf_out_channel, kernel_size=1, stride=1, padding=0)),
+            nn.Sequential(nn.Conv2d(mid_erf_channel, mid_erf_out_channel, kernel_size=1, stride=1, padding=0)),
+            nn.Sequential(nn.Conv2d(mid_erf_channel, mid_erf_out_channel, kernel_size=1, stride=1, padding=0)),])
+
+        self.xt_layer = nn.Sequential(
+                    nn.Conv2d(input_dim, 512, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(512),nn.ReLU(),
+                    nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(512),nn.ReLU(),
+                    nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(512),nn.ReLU(),
+                    nn.Conv2d(512, 512, kernel_size=1, stride=1, padding=0),
+        )
+        
+        self.pj_xt =  nn.Sequential(
+            nn.Linear(1024, 2048),nn.LayerNorm(2048),nn.ReLU(),
+            #nn.Linear(2048, 2048),nn.LayerNorm(2048),nn.ReLU(),
+            #nn.Linear(2048, 2048),nn.LayerNorm(2048),nn.ReLU(),
+            nn.Linear(2048, 512),
+        )
+        
+        self.pj_latent = nn.Sequential(
+                    nn.Linear(768, 2048),nn.LayerNorm(2048),nn.ReLU(),
+                    nn.Linear(2048, 2048),nn.LayerNorm(2048),nn.ReLU(),
+                    nn.Linear(2048, 2048),nn.LayerNorm(2048),nn.ReLU(),
+                    nn.Linear(2048, 512),
+        )
+            
+        self.class_xt = nn.Linear(512, 1)
+    
+        self.block_time_mlp = nn.ModuleList([
+                nn.Sequential(nn.SiLU(), nn.Linear(512 * 2, input_dim * 2)),
+                nn.Sequential(nn.SiLU(), nn.Linear(512 * 2, 512)),
+                nn.Sequential(nn.SiLU(), nn.Linear(512 * 2, 512)),
+        ])
+        #====================================================================
+        # more proj for regression
+        self.class_proj = nn.Linear(hidden_dim, 1)
+    
+    def forward(self, x_embedding, erf_embedding, xt, t_emb, num_actives = 1, mask=None):
+        #print("x_embedding", x_embedding.shape, "erf_embedding", erf_embedding.shape, "xt", xt.shape, 't_emb', t_emb.shape) 
+        
+        masks = []
+        if self.has_input_mask:
+                assert mask is not None 
+                masks.append(mask.float())
+            
+        outputs = []
+        embedding = x_embedding
+            
+        for i in range(self.num_layers):
+            scale_shift  = self.block_time_mlp[i](t_emb)
+            _,emb_size = scale_shift.shape
+            scale_shift = scale_shift[:, None, :].expand(-1,num_actives,-1).reshape(-1, emb_size)
+            scale_shift  = scale_shift[:, :, None, None].expand(-1,-1,embedding.shape[2],embedding.shape[3])
+            scale, shift = scale_shift.chunk(2, dim=1)
+            embedding = embedding * (scale + 1) + shift
+
+            erf_embedding = self.block_fusion_erf_cnn[i](erf_embedding)
+            mee = self.block_reduce_erf_cnn[i](erf_embedding)
+            embedding = torch.cat([embedding,mee], dim=1)
+
+            if len(masks) > 0:
+                embedding = torch.cat([embedding,] + masks, dim=1)
+            embedding = self.main_layers[i](embedding)
+            
+            mask_logits = self.mask_layers[i](embedding) / self.mask_temperature
+            mask_weights = mask_logits.sigmoid()
+            masks.insert(0, mask_weights) 
+    
+            out = {}
+    
+            # -------- classification -------- #
+            mask_weights = mask_weights / mask_weights.sum(dim=[2, 3], keepdim=True)
+            mid_latent = (embedding * mask_weights).sum(dim=[2, 3])
+                
+            # dropout
+            latent = self.dropout(mid_latent)
+                
+            out['class'] = self.class_proj(latent)
+            outputs.append(out)
+            
+        results = [o['class'] for o in outputs]
+        #print(x_embedding.shape)
+        
+        sub_out = self.xt_layer(x_embedding)
+        sub_out = sub_out.sum(dim=[2, 3])
+        #print(sub_out
+        xt_latent = torch.cat([sub_out,xt],-1)
+        xt_latent = xt + self.pj_xt(xt_latent)
+        latent = torch.cat([mid_latent, xt_latent],-1)
+        latent = self.pj_latent(latent)
+        latent = self.dropout(latent)
+        xt_cls = self.class_xt(latent)
+        
+        results.append(xt_cls)
+               
+        if not self.training:
+            results = results[-1]
+        return results, latent
+        
+def box_cxcywh_to_xyxy(bbox) -> torch.Tensor:
+    cx, cy, w, h = bbox.unbind(-1)
+    new_bbox = [(cx - 0.5 * w), (cy - 0.5 * h), (cx + 0.5 * w), (cy + 0.5 * h)]
+    return torch.stack(new_bbox, dim=-1)
+
+
+def box_xyxy_to_cxcywh(bbox) -> torch.Tensor:
+    x0, y0, x1, y1 = bbox.unbind(-1)
+    new_bbox = [(x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0), (y1 - y0)]
+    return torch.stack(new_bbox, dim=-1)
+
+class MSRCM(nn.Module):
+    def __init__(self,cls_input_dim, bg_input_dim, hidden_dim, num_cls_layers, roi_align, cls_temp):
+        super().__init__()
+        self.cls_temp = cls_temp
+        self.roi_align = roi_align
+        self.per_cls_cnn = SuppportRegionNet(cls_input_dim, hidden_dim, num_layers=num_cls_layers, erf_in_channel = 3 * ERF_CHANNEL)
+        self.bg_cnn = SuppportRegionNet(bg_input_dim, hidden_dim, num_layers=num_cls_layers, erf_in_channel = 2 * ERF_CHANNEL)
+
+        self.c_erf = nn.Sequential(nn.Conv2d(1024, 512, kernel_size=1, stride=1, padding=0),nn.BatchNorm2d(512),nn.ReLU(),
+                nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(512),nn.ReLU(),
+                nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(512),nn.ReLU(),
+                nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(512),nn.ReLU(),
+                                  nn.Conv2d(512, 384, kernel_size=1, stride=1, padding=0)
+                                  )
+
+        
+        self.c_extract_cls = nn.Sequential(
+            nn.Conv2d(384 * 2, 384, kernel_size=1, stride=1, padding=0),nn.BatchNorm2d(384),nn.ReLU(),
+            nn.Conv2d(384, 384, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(384),nn.ReLU(),
+            nn.Conv2d(384, 384, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(384),nn.ReLU(),
+            nn.Conv2d(384, 384, kernel_size=1, stride=1, padding=0),)
+            
+        self.num_timesteps = 1000
+        
+        self.time_mlp = nn.Sequential(
+                SinusoidalPositionEmbeddings(256),
+                nn.Linear(256,1024),
+                nn.GELU(),
+                nn.Linear(1024, 1024),)
+        self.erf_time_mlp = nn.Sequential(nn.SiLU(), nn.Linear(512 * 2, 384 * 2))
+
+        self.roialign_size = 7
+        self.erf_channel = ERF_CHANNEL
+        self.erf_fc_intra_class = nn.Linear(self.erf_channel, self.erf_channel)
+        self.erf_fc_other_class = nn.Linear(self.erf_channel, self.erf_channel)
+        self.erf_fc_back_class = nn.Linear(530, self.erf_channel)
+        self.erf_fc_bg_class = nn.Linear(self.erf_channel, self.erf_channel)
+        self.erf_cv =  nn.Conv2d(self.erf_channel * 3, self.erf_channel * 3, kernel_size=1, stride=1, padding=0)
+        self.bg_erf_cv = nn.Conv2d(self.erf_channel  * 2, self.erf_channel * 2, kernel_size=1, stride=1, padding=0)
+
+    def forward_class_dist(self, num_classes, num_active_classes,  erf_roi_features, class_indices,class_weights, bg_class_weights):
+        
+        erf_roi_features = erf_roi_features.flatten(2)
+        bs,_,spatial_size = erf_roi_features.shape
+        feats = erf_roi_features.transpose(-2, -1) @ class_weights.T
+        
+        #print("feats", feats.shape)
+        indexes = torch.arange(0, num_classes, device=feats.device)[None, None, :].repeat(bs, spatial_size, 1)
+        
+        other_classes = [] 
+        for i in range(num_active_classes):
+            cmask = indexes != class_indices[:, i].view(-1, 1, 1)
+            _ = torch.gather(feats, 2, indexes[cmask].view(bs, spatial_size, num_classes - 1)) # N x spatial x classes-1
+            other_classes.append(_[:, :, None, :]) 
+        
+        other_classes = torch.cat(other_classes, dim=2)  # N x spatial x classes x classes-1
+        other_classes = other_classes.permute(0, 2, 1, 3) # N x classes x spatial x classes-1
+        other_classes = other_classes.flatten(0, 1) # (Nxclasses) x spatial x classes-1
+        other_classes, _ = torch.sort(other_classes, dim=-1)
+        other_classes = interpolate(other_classes, self.erf_channel, mode='linear') # (Nxclasses) x spatial x T
+        other_classes = self.erf_fc_other_class(other_classes) # (Nxclasses) x spatial x emb
+        other_classes = other_classes.permute(0, 2, 1) # (Nxclasses) x emb x spatial
+        # (Nxclasses) x emb x S x S
+        inter_dist_emb = other_classes.reshape(bs * num_active_classes, -1, self.roialign_size, self.roialign_size)
+        #print("inter_dist_emb", inter_dist_emb.shape)
+        intra_feats = torch.gather(feats, 2, class_indices[:, None, :].repeat(1, spatial_size, 1))
+        intra_dist_emb = distance_embed(intra_feats.flatten(0, 1), num_pos_feats=self.erf_channel) 
+        intra_dist_emb = self.erf_fc_intra_class(intra_dist_emb)
+        intra_dist_emb = intra_dist_emb.reshape(bs, spatial_size, num_active_classes, -1)
+        # (Nxclasses) x emb x S x S
+        intra_dist_emb = intra_dist_emb.permute(0, 2, 3, 1).flatten(0, 1).reshape(bs * num_active_classes, -1, 
+                                                                                    self.roialign_size, self.roialign_size)
+        #print("intra_dist_emb", intra_dist_emb.shape)
+
+        bg_feats = erf_roi_features.transpose(-2, -1) @ bg_class_weights.T # N x spatial x back
+        bg_dist_emb = self.erf_fc_back_class(bg_feats) # N x spatial x emb
+        bg_dist_emb = bg_dist_emb.permute(0, 2, 1).reshape(bs, -1, self.roialign_size, self.roialign_size)
+        #print("bg_dist_emb", bg_dist_emb.shape)
+        
+        bg_dist_emb_c = bg_dist_emb[:, None, :, :, :].expand(-1, num_active_classes, -1, -1, -1).flatten(0, 1)
+        #print("bg_dist_emb_c", bg_dist_emb_c.shape)
+
+        per_cls_input = torch.cat([intra_dist_emb, inter_dist_emb, bg_dist_emb_c], dim=1)
+        # N x 1
+        # feats: N x spatial x class
+        cls_dist_feats = interpolate(torch.sort(feats, dim=2).values, self.erf_channel, mode='linear') # N x spatial x T
+        bg_cls_dist_emb = self.erf_fc_bg_class(cls_dist_feats) # N x spatial x emb
+        bg_cls_dist_emb = bg_cls_dist_emb.permute(0, 2, 1).reshape(bs, -1, self.roialign_size, self.roialign_size)
+        bg_per_cls_input = torch.cat([bg_cls_dist_emb, bg_dist_emb], dim=1)
+
+        erf_feature_inputs = self.erf_cv(per_cls_input)
+        bg_erf_feature_inputs = self.bg_erf_cv(bg_per_cls_input)
+        
+        return erf_feature_inputs, bg_erf_feature_inputs
+        
+    def _cforward(self, bs, timestep, rois, num_active_classes, patch_tokens, per_cls_input, bg_per_cls_input, \
+                  class_weights, bg_class_weights, class_indices, num_classes):
+
+        t_emb = self.time_mlp(timestep)
+        
+        expand_rate = ER_MIN + (ER_MAX-ER_MIN)* (timestep /  self.num_timesteps)
+        expand_rate = expand_rate[:,None].expand(-1,2)
+        
+        erf_rois = rois.clone()
+        xywh = box_xyxy_to_cxcywh(erf_rois[:,1:])
+        xywh[:, 2:] =  xywh[:, 2:]  * expand_rate
+        erf_rois[:,1:] = box_cxcywh_to_xyxy(xywh)
+        erf_roi_features = self.roi_align(patch_tokens, erf_rois)
+
+        erf_feature_inputs, bg_erf_feature_inputs = self.forward_class_dist(num_classes, num_active_classes,  erf_roi_features, 
+                                                                            class_indices,class_weights, bg_class_weights)
+        erf_roi_features = self.c_erf(erf_roi_features)
+        
+        N, D, S, _ = erf_roi_features.shape
+        erf_roi_features = erf_roi_features.unsqueeze(1).expand(-1,num_active_classes,-1,-1,-1).reshape(N * num_active_classes, D, S, S)
+        scale_shift  = self.erf_time_mlp(t_emb)
+        _,emb_size = scale_shift.shape
+        scale_shift = scale_shift[:, None, :].expand(-1,num_active_classes,-1).reshape(-1, emb_size)
+        scale_shift  = scale_shift[:, :, None, None].expand(-1,-1,erf_roi_features.shape[2],erf_roi_features.shape[3])
+        scale, shift = scale_shift.chunk(2, dim=1)
+        erf_roi_features = erf_roi_features * (scale + 1) + shift
+        
+        feature_inputs = torch.cat([erf_roi_features, per_cls_input], 1)
+        out = self.c_extract_cls(feature_inputs)
+        per_cls_input = per_cls_input + out
+        
+        xt = torch.randn([per_cls_input.shape[0], 512], device = per_cls_input.device)
+        xt_bg = torch.randn([ bg_per_cls_input.shape[0], 512], device = bg_per_cls_input.device)
+
+        cls_logits, latent = self.per_cls_cnn(per_cls_input, erf_feature_inputs, xt, t_emb, num_active_classes)
+        bg_logits, bg_latent = self.bg_cnn(bg_per_cls_input, bg_erf_feature_inputs, xt_bg, t_emb)
+
+        if isinstance(cls_logits, list):
+            cls_logits = [v.reshape(bs, num_active_classes) for v in cls_logits]
+        else:
+            cls_logits = cls_logits.reshape(bs, num_active_classes)
+                
+        if isinstance(bg_logits, list):
+            logits = []
+            for c,b in zip(cls_logits, bg_logits):
+                logits.append(torch.cat([c, b], dim=1) / self.cls_temp)
+        else:
+            # N x (classes + 1)
+            logits = torch.cat([cls_logits, bg_logits], dim=1)
+            logits = logits / self.cls_temp
+        return logits, latent, 
+
+    
+        
+    def forward(self, bs, rois,num_classes, num_active_classes, patch_tokens, per_cls_input, bg_per_cls_input, class_indices, \
+                class_weights, bg_class_weights):
+        #print('class', num_classes, num_active_classes)
+        if self.training:
+            timestep = torch.randint(0, self.num_timesteps, (rois.shape[0],), device=per_cls_input.device).long()
+            logits, latent,  = self._cforward(bs,timestep, rois, num_active_classes, patch_tokens, \
+                                            per_cls_input, bg_per_cls_input, class_weights, bg_class_weights, class_indices, num_classes)
+        else:
+            logits_ct = [None] * 5
+            vcs = []
+            timestep = (torch.zeros(rois.shape[0], device=per_cls_input.device)*1000).long()
+                    
+            bg = torch.ones(class_indices.shape[0],1) * num_classes
+            class_indices_my = torch.cat([class_indices,bg.to(class_indices.device)],-1)
+                    
+            for i in range(5):
+                timestep_ct = (timestep + self.num_timesteps//5 * i + 1) % self.num_timesteps
+                logits_ct[i], latent_ct,  = self._cforward(bs,timestep_ct, rois, num_active_classes, patch_tokens, \
+                                                        per_cls_input, bg_per_cls_input, class_weights, bg_class_weights, \
+                                                           class_indices, num_classes)
+                softmax_logits_ct = F.softmax(logits_ct[i], -1)
+                v, ix = softmax_logits_ct.max(-1)
+                c = torch.gather(class_indices_my, 1, ix.unsqueeze(1)).squeeze(1)
+                vcs.append(torch.cat([v[None,:], c[None,:],timestep_ct[None, :]],0)[None, ...])
+                logits_ct[i] = logits_ct[i][None,:]
+
+            dets = torch.cat(vcs,0).permute(-1,0,1)
+            logits_ct = torch.cat(logits_ct, 0 )
+            exp_idx = torch.where(dets[...,1].std(-1)==0)[0]
+            nexp_idx = torch.where(dets[...,1].std(-1)!=0)[0]
+            nequ_dets = dets[nexp_idx]
+            dets_idx = torch.zeros(dets.shape[0], device = per_cls_input.device).long()
+
+            freq_obj_idx, _ = torch.mode(nequ_dets[...,1], dim=1)
+            has_80 = (nequ_dets[...,1] == num_classes).any(dim=1)  # [256], bool
+            freq_obj_idx[has_80] = num_classes
+                        
+            tmp_scores = torch.zeros_like(nequ_dets[...,1], device = per_cls_input.device)#.long()
+            cidx = nequ_dets[...,1] == freq_obj_idx.unsqueeze(-1).expand(-1,5)
+            tmp_scores[cidx] = nequ_dets[...,0][cidx]
+                        
+            argmax_tmp_idx = tmp_scores.argmax(-1)
+            dets_idx[nexp_idx] = argmax_tmp_idx
+                        
+            #处理时间步长结果相同的样本
+            dets_idx[exp_idx] = dets[exp_idx][...,0].argmax(-1)
+            #索引
+            #print(dets_idx.shape,all_logits.shape)
+            logits = torch.gather(logits_ct, 0, dets_idx.view(1,-1,1).expand(-1,-1,11)).squeeze(0)
+            reg_timesteps = dets_idx * 249
+        return logits
+
+
+    def reg_forward(self, pred_rois, gt_rois=None, img_h=-1, img_w=-1, pooler_size=14, timesteps = None):
+        device = pred_rois.device
+        N = len(pred_rois)
+        assert img_h > 0 and img_w > 0
+        if gt_rois is not None:
+            assert len(pred_rois) == len(gt_rois)
+        expand_rate = 8 - 7 * (timesteps /  self.num_timesteps)
+        expand_rate =  torch.sqrt(expand_rate)
+
+        
+        tmp = box_xyxy_to_cxcywh(pred_rois)
+        tmp[:, 2] *= expand_rate
+        tmp[:, 3] *= expand_rate
+
+        expanded_rois = box_cxcywh_to_xyxy(tmp)
+        expanded_rois = box_xyxy_clamp(expanded_rois, h=img_h, w=img_w)
+
+        # gt guarantee expansion
+        if gt_rois is not None:
+            gt_expanded_rois = box_merge(pred_rois, gt_rois) # N x 4
+            final_rois = box_merge(expanded_rois, gt_expanded_rois)
+            covered_flag = torch.all(final_rois == expanded_rois, dim=1)
+        else:
+            final_rois = expanded_rois
+            covered_flag = None
+        
+        x, y = torch.arange(pooler_size, device=device), torch.arange(pooler_size, device=device)
+        x, y = x[None, ...].repeat(N, 1), y[None, ...].repeat(N, 1) # N x K
+        start_point = final_rois[:, :2] # left top
+        wh = box_xyxy_to_cxcywh(final_rois)[:, 2:]
+        grid_step = wh / pooler_size
+        init_grid_step = grid_step / 2
+        
+        x = x * grid_step[:, :1] + init_grid_step[:, :1] + start_point[:, :1] # N x K
+        y = y * grid_step[:, 1:] + init_grid_step[:, 1:] + start_point[:, 1:] # N x K
+    
+        mask_w = (x >= pred_rois[:, 0].unsqueeze(1)) & (x <= pred_rois[:, 2].unsqueeze(1)) 
+        mask_h = (y >= pred_rois[:, 1].unsqueeze(1)) & (y <= pred_rois[:, 3].unsqueeze(1))
+        pred_roi_mask = mask_h.reshape(N, -1, 1) * mask_w.reshape(N, 1, -1)
+    
+        if gt_rois is not None:
+            mask_w = (x >= gt_rois[:, 0].unsqueeze(1)) & (x <= gt_rois[:, 2].unsqueeze(1)) 
+            mask_h = (y >= gt_rois[:, 1].unsqueeze(1)) & (y <= gt_rois[:, 3].unsqueeze(1))
+            gt_roi_mask = mask_h.reshape(N, -1, 1) * mask_w.reshape(N, 1, -1)
+        else:
+            gt_roi_mask = None
+        return final_rois, pred_roi_mask, gt_roi_mask, covered_flag

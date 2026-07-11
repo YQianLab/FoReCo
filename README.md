@@ -1,150 +1,137 @@
-# Detect Every Thing with Few Examples
+# FoReCo: Foundation-Guided Proposal Distribution and Context-Consistent Representation Learning for Few-Shot Object Detection
 
-[![arXiv](https://img.shields.io/badge/arXiv-2309.12969-b31b1b.svg)](https://arxiv.org/abs/2309.12969) **Accepted at CoRL 2024.**   
+> **Paper status:** The FoReCo paper is currently under review.
 
-[![PWC](https://img.shields.io/endpoint.svg?url=https://paperswithcode.com/badge/detect-every-thing-with-few-examples/open-vocabulary-object-detection-on-lvis-v1-0)](https://paperswithcode.com/sota/open-vocabulary-object-detection-on-lvis-v1-0?p=detect-every-thing-with-few-examples) [![PWC](https://img.shields.io/endpoint.svg?url=https://paperswithcode.com/badge/detect-every-thing-with-few-examples/open-vocabulary-object-detection-on-mscoco)](https://paperswithcode.com/sota/open-vocabulary-object-detection-on-mscoco?p=detect-every-thing-with-few-examples)  [![PWC](https://img.shields.io/endpoint.svg?url=https://paperswithcode.com/badge/detect-every-thing-with-few-examples/few-shot-object-detection-on-ms-coco-10-shot)](https://paperswithcode.com/sota/few-shot-object-detection-on-ms-coco-10-shot?p=detect-every-thing-with-few-examples)  [![PWC](https://img.shields.io/endpoint.svg?url=https://paperswithcode.com/badge/detect-every-thing-with-few-examples/few-shot-object-detection-on-ms-coco-30-shot)](https://paperswithcode.com/sota/few-shot-object-detection-on-ms-coco-30-shot?p=detect-every-thing-with-few-examples)   [![PWC](https://img.shields.io/endpoint.svg?url=https://paperswithcode.com/badge/detect-every-thing-with-few-examples/one-shot-object-detection-on-coco)](https://paperswithcode.com/sota/one-shot-object-detection-on-coco?p=detect-every-thing-with-few-examples)
+FoReCo is a few-shot object detection framework built upon [DE-ViT](https://github.com/mlzxy/devit). It uses frozen visual foundation-model representations and class prototypes to improve the localization and recognition of novel categories from only a few annotated examples.
 
+FoReCo contains two main components:
 
-We present DE-ViT, an open-set object detector in this repository.
-In contrast to the popular open-vocabulary approach, we follow the few-shot formulation to represent each category with few support images rather than language. Our results shows potential for using images as category representation. 
-DE-ViT establishes new state-of-the-art on open-vocabulary, few-shot, and one-shot object detection benchmark with COCO and LVIS.
+- **Foundation-Space Class-Wise Proposal Generator (FCPG):** generates category-aware object proposals directly from foundation-model features and class prototypes, reducing dependence on a separately pretrained proposal generator.
+- **Cross-Scale Contextual Consistency Mechanism (CSCM):** constructs support regions with different contextual scales and uses their prediction consistency to obtain more reliable region representations and classification results.
 
-
-https://github.com/user-attachments/assets/2aab77f0-73cc-4ddd-a091-2c6fff27eb04
-
+The implementation, environment configuration, dataset organization, prototype construction, training scripts, and evaluation settings generally follow DE-ViT.
 
 ## Installation
 
 ```bash
-git clone https://github.com/mlzxy/devit.git
-conda create -n devit  python=3.9 
-conda activate devit
-pip install -r devit/requirements.txt
-pip install -e ./devit
+git clone <FoReCo-repository-url>
+cd FoReCo
+
+conda create -n foreco python=3.9
+conda activate foreco
+
+pip install -r requirements.txt
+pip install -e .
 ```
 
-Next, check [Downloads.md](Downloads.md) for instructions to setup datasets and model checkpoints.
+FoReCo is developed using Detectron2 and follows the dependency configuration of DE-ViT. Please refer to the original [DE-ViT repository](https://github.com/mlzxy/devit) if additional environment or compilation issues occur.
 
-## Running Scripts
+## Enable FoReCo
 
-Download datasets and checkpoints before running scripts.
+Before training or evaluating FoReCo, open:
 
-## Demo
-
-![](demo/output/ycb.out.jpg)
-
-```bash
-python3 ./demo/demo.py # will generate demo/output/ycb.out.jpg
+```text
+FoReCo/detectron2/modeling/meta_arch/foreco/__init__.py
 ```
 
-The notebook [demo/build_prototypes.ipynb](demo/build_prototypes.ipynb) builds prototypes for YCB objects using ViT-L/14 and our provided example images.
+Set both switches to `True`:
+
+```python
+USE_CSCM = True
+USE_FCPG = True
+```
+
+Both modules should be enabled when running the complete FoReCo framework.
+
+## Dataset Preparation
+
+The dataset preparation and directory organization follow DE-ViT. Please prepare the datasets, class splits, support examples, category prototypes, and pretrained checkpoints according to the instructions provided in DE-ViT.
+
+FoReCo is evaluated under the following settings:
+
+- **COCO few-shot object detection:** 10-shot and 30-shot settings;
+- **PASCAL VOC few-shot object detection:** 1-, 2-, 3-, 5-, and 10-shot settings on three standard splits;
+- **COCO one-shot object detection:** standard one-shot splits.
+
+Please check [Downloads.md](Downloads.md) and [Tools.md](Tools.md), when available in the repository, for dataset links, checkpoint preparation, prototype construction, and weight conversion. The corresponding files and annotations should remain consistent with the DE-ViT configuration.
 
 ## Training
 
+Download and prepare the required datasets, DINOv2 weights, category prototypes, and initialization checkpoints before training.
+
+The training commands follow the DE-ViT script interface.
+
 ```bash
-vit=l task=ovd dataset=coco bash scripts/train.sh  # train open-vocabulary COCO with ViT-L
+# COCO few-shot object detection
+vit=l task=fsod dataset=coco shot=10 bash scripts/train.sh
+vit=l task=fsod dataset=coco shot=30 bash scripts/train.sh
 
-# task=ovd / fsod / osod
-# dataset=coco / lvis / voc
-# vit=s / b / l 
-# split = 1 / 2 / 3 / 4 for coco one shot, and 1 / 2 / 3 for voc few-shot. 
+# PASCAL VOC few-shot object detection
+vit=l task=fsod dataset=voc split=1 shot=5 bash scripts/train.sh
 
-# few-shot env var `shot = 5 / 10 / 30`
-vit=l task=fsod shot=10 bash scripts/train.sh 
-
-# one-shot env var `split = 1 / 2 / 3 / 4`
-vit=l task=osod split=1 bash script/train.sh
-
-# detectron2 options can be provided through args, e.g.,
-task=ovd dataset=lvis bash scripts/train.sh MODEL.MASK_ON True # train lvis with mask head
-
-# another env var is `num_gpus = 1 / 2 ...`, used to control
-# how many gpus are used
+# COCO one-shot object detection
+vit=l task=osod dataset=coco split=1 bash scripts/train.sh
 ```
 
+Available script-level options generally follow DE-ViT:
+
+```text
+task:     fsod / osod
+dataset:  coco / voc
+vit:      s / b / l
+shot:     1 / 2 / 3 / 5 / 10 / 30, depending on the benchmark
+split:    1 / 2 / 3 for PASCAL VOC and 1 / 2 / 3 / 4 for COCO one-shot
+num_gpus: number of GPUs used for training
+```
+
+Detectron2 configuration options can also be appended to the command line. For example:
+
+```bash
+vit=l task=fsod dataset=coco shot=10 num_gpus=4 \
+    bash scripts/train.sh \
+    OUTPUT_DIR output/foreco/coco/10shot
+```
 
 ## Evaluation
 
-All evaluations can be run without training, as long as the checkpoints are downloaded.
-
-The script-level environment variables are the same to training.
+Evaluation uses the same environment variables and dataset settings as training.
 
 ```bash
-vit=l task=ovd dataset=coco bash scripts/eval.sh # evaluate COCO OVD with ViT-L/14
+# COCO 10-shot evaluation
+vit=l task=fsod dataset=coco shot=10 bash scripts/eval.sh
 
-vit=l task=ovd dataset=lvis bash scripts/eval.sh DE.TOPK 3  MODEL.MASK_ON True  # evaluate LVIS OVD with ViT-L/14
+# COCO 30-shot evaluation
+vit=l task=fsod dataset=coco shot=30 bash scripts/eval.sh
 
-# evaluate Pascal VOC split-3 with ViT-L/14 with 5 shot
-vit=l task=fsod dataset=voc split=3 shot=5 bash scripts/eval.sh 
+# PASCAL VOC split-3, 5-shot evaluation
+vit=l task=fsod dataset=voc split=3 shot=5 bash scripts/eval.sh
+
+# COCO one-shot split-1 evaluation
+vit=l task=osod dataset=coco split=1 bash scripts/eval.sh
 ```
 
+All required datasets, prototypes, and checkpoints must be prepared before evaluation.
 
-## RPN Training
+## Notes
 
-```bash
-bash scripts/train_rpn.sh  ARG
-# change ARG to ovd / os1 / os2 / os3 / os4 / fs14
-# corresponds to open-vocabulary / one-shot splits 1-4 / few-shot
-
-bash scripts/train_rpn.voc.sh  ARG
-# change ARG to 1, 2, 3 for split 1/2/3.
-```
-
-Check [Tools.md](Tools.md) for intructions to build prototype and prepare weights.
-
-
- 
-## Changes
-
-
-- Recent updates include the experiments on Pascal VOC. 
-
-
-- A bug on generalized iou loss is found and fixed, which may cause performance drop compared to the released checkpoint if you retrain it from scratch. 
-
-
-- A refactored implementation of DeViT is provided at [detectron2/modeling/meta_arch/devit_update.py](detectron2/modeling/meta_arch/devit_update.py) that exactly matches the paper architecture, whose region propagation is implemented at [lib/regionprob_update.py](lib/regionprob_update.py). This implementation actually performs better than the previous one. I remember it gets like 52-53 mAP on COCO open-vocabulary with ViT-L but I lost the checkpoints. It requires more GPU memory and I haven't rertrained it on LVIS yet. You can train it on COCO with the following command: 
-   ```bash
-   python3 tools/train_net.py    --num-gpus 4  \
-            --config-file configs/open-vocabulary/coco/vitl.yaml \
-            MODEL.WEIGHTS  weights/initial/open-vocabulary/vitl+rpn.pth \
-            DE.OFFLINE_RPN_CONFIG configs/RPN/mask_rcnn_R_50_C4_1x_ovd_FSD.yaml \
-            OUTPUT_DIR output/train/open-vocabulary/coco/vitl/ \
-            MODEL.META_ARCHITECTURE OpenSetDetectorWithExamples_refactored
-   ```
-
-
-- Drawbacks of this work (since it has been accepted finally so I will just say it here): 
-    - It tend to detect objects that do not belong to the prototypes, especially for retailed products that are not presented in the training data. For example, if you have "can", "bottle", and "toy" in the scene, but you only have "can" and "bottle" in the class prototypes.  The ideal performance is to mark "toy" as background, but DE-ViT tends to detect "toy" as either "can" or "bottle". 
-      
-      
-    - The LVIS model has a low AP on the person class, but this does not happen on the model trained on COCO. I think the reason could be LVIS contains so many object classes that overlap with human body. 
-      
-      
-    There sure will be many ways to fix them, using both the class prototypes and low-level spatial features at the same time could be a good starting point. But I am not working on the few-shot object detection task at this moement. 
-
-
-
+- FoReCo uses the DE-ViT training and evaluation pipeline as its implementation basis.
+- Keep the dataset registration, category splits, support examples, and prototype files consistent with DE-ViT.
+- Enable both `USE_FCPG` and `USE_CSCM` to run the complete FoReCo model.
+- When FCPG is enabled, class-wise proposals are generated from foundation-space representations and class prototypes rather than relying on a separately pretrained RPN.
+- The paper and code are still being organized during the review process. Checkpoints and additional instructions will be updated when they are ready for release.
 
 ## Acknowledgement
 
+This repository is built upon [DE-ViT](https://github.com/mlzxy/devit) and [Detectron2](https://github.com/facebookresearch/detectron2), and uses visual representations from [DINOv2](https://github.com/facebookresearch/dinov2).
 
-This repository was built on top of [RegionCLIP](https://github.com/microsoft/RegionCLIP) and [DINOv2](https://github.com/facebookresearch/dinov2). We thank the effort from our community.
-
+We sincerely thank the authors and contributors of DE-ViT, Detectron2, DINOv2, [RegionCLIP](https://github.com/microsoft/RegionCLIP), and the broader open-source computer vision community for their valuable work.
 
 ## Citation
 
-```
-@misc{zhang2024detect,
-      title={Detect Everything with Few Examples}, 
-      author={Xinyu Zhang and Yuhan Liu and Yuting Wang and Abdeslam Boularias},
-      year={2024},
-      eprint={2309.12969},
-      archivePrefix={arXiv},
-      primaryClass={cs.CV},
-      url={https://arxiv.org/abs/2309.12969}, 
-}
-```
+The FoReCo paper is currently under review. Citation information will be provided after the paper becomes publicly available.
 
+Please also consider citing DE-ViT and the related foundation-model works on which this repository is built.
 
+## License
 
+Please follow the licenses of this repository and all third-party projects, pretrained models, and datasets used by FoReCo.

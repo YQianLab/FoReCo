@@ -1,0 +1,161 @@
+
+from typing import Dict, List, Optional, Tuple
+import torch
+from torch import nn
+from torch.nn import functional as F
+import math
+from lib.regionprop import box_xyxy_clamp, box_merge
+
+
+def box_cxcywh_to_xyxy(bbox) -> torch.Tensor:
+    cx, cy, w, h = bbox.unbind(-1)
+    new_bbox = [(cx - 0.5 * w), (cy - 0.5 * h), (cx + 0.5 * w), (cy + 0.5 * h)]
+    return torch.stack(new_bbox, dim=-1)
+
+
+def box_xyxy_to_cxcywh(bbox) -> torch.Tensor:
+    x0, y0, x1, y1 = bbox.unbind(-1)
+    new_bbox = [(x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0), (y1 - y0)]
+    return torch.stack(new_bbox, dim=-1)
+
+
+
+class SuppportRegionNet(nn.Module):
+    def __init__(self, input_dim, hidden_dim, has_input_mask=False, num_layers=3, dropout=0.5, 
+                mask_temperature=0.1 # embedding | class
+    ):
+        super().__init__()
+        self.has_input_mask = has_input_mask
+        start_mask_dim = 1 if has_input_mask else 0
+        self.mask_temperature = mask_temperature
+
+        self.main_layers = nn.ModuleList()
+        self.mask_layers = nn.ModuleList()
+        self.dropout = nn.Dropout(p=dropout)
+        self.num_layers = num_layers
+
+        for i in range(num_layers):
+            channels = input_dim if i == 0 else hidden_dim
+            self.main_layers.append(nn.Sequential(
+                nn.Conv2d(channels + start_mask_dim, hidden_dim, kernel_size=3, stride=1, padding=1),
+                nn.BatchNorm2d(hidden_dim),
+                nn.ReLU(),
+            ))
+
+            self.mask_layers.append(nn.Conv2d(hidden_dim, 1, kernel_size=3, stride=1, padding=1))
+            start_mask_dim += 1
+        
+        # more proj for regression
+        self.class_proj = nn.Linear(hidden_dim, 1)
+
+    def forward(self, embedding, mask=None):
+        masks = []
+        if self.has_input_mask:
+            assert mask is not None 
+            masks.append(mask.float())
+        
+        outputs = []
+        for i in range(self.num_layers):
+            if len(masks) > 0:
+                embedding = torch.cat([embedding,] + masks, dim=1)
+            
+            embedding = self.main_layers[i](embedding)
+
+            # merge2 (bad)
+            # embedding = self.dropout(embedding)
+
+            mask_logits = self.mask_layers[i](embedding) / self.mask_temperature
+            mask_weights = mask_logits.sigmoid()
+            masks.insert(0, mask_weights) 
+
+            out = {}
+
+            # -------- classification -------- #
+            mask_weights = mask_weights / mask_weights.sum(dim=[2, 3], keepdim=True)
+            latent = (embedding * mask_weights).sum(dim=[2, 3])
+            
+            # dropout
+            latent = self.dropout(latent)
+            
+            out['class'] = self.class_proj(latent)
+            outputs.append(out)
+            
+
+        results = [o['class'] for o in outputs]
+
+        if not self.training:
+            results = results[-1]
+        return results
+        
+
+class MSRCM(nn.Module):
+    def __init__(self,cls_input_dim, bg_input_dim, hidden_dim, num_cls_layers, roi_align, cls_temp):
+        super().__init__()
+        self.cls_temp = cls_temp
+        self.roi_align = roi_align
+        self.per_cls_cnn = SuppportRegionNet(cls_input_dim, hidden_dim, num_layers=num_cls_layers,)
+        self.bg_cnn = SuppportRegionNet(bg_input_dim, hidden_dim, num_layers=num_cls_layers, )
+
+        self.c_extract = nn.Sequential(nn.Conv2d(1024, 512, kernel_size=1, stride=1, padding=0),nn.BatchNorm2d(512),nn.ReLU(),
+                nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(512),nn.ReLU(),
+                nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(512),nn.ReLU(),
+                nn.Conv2d(512, 512, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(512),nn.ReLU(),)
+        self.c_pj = nn.Conv2d(512, 384, kernel_size=1, stride=1, padding=0)
+        self.bg_c_pj = nn.Conv2d(512, 256, kernel_size=1, stride=1, padding=0)
+        
+        self.c_fusion = nn.Sequential(
+            nn.Conv2d(384 * 2, 384, kernel_size=1, stride=1, padding=0),nn.BatchNorm2d(384),nn.ReLU(),
+            nn.Conv2d(384, 384, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(384),nn.ReLU(),
+            nn.Conv2d(384, 384, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(384),nn.ReLU(),
+            nn.Conv2d(384, 384, kernel_size=1, stride=1, padding=0),)
+        self.bg_c_fusion = nn.Sequential(
+            nn.Conv2d(256 * 2, 256, kernel_size=1, stride=1, padding=0),nn.BatchNorm2d(256),nn.ReLU(),
+            nn.Conv2d(256, 256, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(256),nn.ReLU(),
+            nn.Conv2d(256, 256, kernel_size=3, stride=1, padding=1),nn.BatchNorm2d(256),nn.ReLU(),
+            nn.Conv2d(256, 256, kernel_size=1, stride=1, padding=0),)
+        
+        self.roialign_size = 7
+
+    def _cforward(self, bs, rois, roi_features, num_classes, num_active_classes, patch_tokens, per_cls_input, bg_per_cls_input, ):
+        c_roi_features = self.c_extract(roi_features)
+        pj_c_roi_features = self.c_pj(c_roi_features)
+        bg_pj_c_roi_features = self.bg_c_pj(c_roi_features)
+        
+        N, D, S, _ = pj_c_roi_features.shape
+        pj_c_roi_features = pj_c_roi_features.unsqueeze(1).expand(-1,num_active_classes,-1,-1,-1).reshape(N * num_active_classes, D, S, S)
+        feature_inputs = torch.cat([pj_c_roi_features, per_cls_input], 1)
+        feature_inputs = self.c_fusion(feature_inputs)
+        per_cls_input = per_cls_input + feature_inputs
+
+        bg_feature_inputs = torch.cat([bg_pj_c_roi_features, bg_per_cls_input], 1)
+        bg_feature_inputs = self.bg_c_fusion(bg_feature_inputs)
+        bg_per_cls_input = bg_per_cls_input + bg_feature_inputs
+
+        print(per_cls_input.shape, bg_per_cls_input.shape)
+
+        
+
+
+        
+        cls_logits, bg_logits = self.per_cls_cnn(per_cls_input,),  self.bg_cnn(bg_per_cls_input,)
+        
+        if isinstance(cls_logits, list): cls_logits = [v.reshape(bs, num_active_classes) for v in cls_logits]
+        else:cls_logits = cls_logits.reshape(bs, num_active_classes)
+                
+        if isinstance(bg_logits, list):
+            logits = []
+            for c,b in zip(cls_logits, bg_logits):
+                logits.append(torch.cat([c, b], dim=1) / self.cls_temp)
+        else:
+            # N x (classes + 1)
+            logits = torch.cat([cls_logits, bg_logits], dim=1)
+            logits = logits / self.cls_temp
+        return logits,
+            
+
+    def forward(self, bs, rois, roi_features, num_classes, num_active_classes, patch_tokens, per_cls_input, bg_per_cls_input, class_indices, \
+                class_weights, bg_class_weights):
+            
+        logits, = self._cforward(bs, rois, roi_features, num_classes, num_active_classes, patch_tokens, \
+                                            per_cls_input, bg_per_cls_input, )
+        return logits
